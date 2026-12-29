@@ -10,46 +10,78 @@ permissions:
 
 concurrency:
   group: commitar-xml
+  queue: max
   cancel-in-progress: false
 
 jobs:
   build:
     runs-on: ubuntu-latest
+    timeout-minutes: 60
     steps:
       - uses: actions/checkout@v4
+        with:
+          ref: main
+          fetch-depth: 0
       - name: Setup Python
         uses: actions/setup-python@v5
         with:
           python-version: '3.11'
+      - name: Verificar atualidade dos arquivos fonte
+        run: |
+          python - <<'PY'
+          import subprocess, datetime, sys
+          arquivos = ['epg_guiadetv.xml','epg_meuguia.xml','epg_tvplus.xml','epg_mitv.xml',
+                      'epg_webfinal.xml','epg_UFCfightpass.xml','epg_urbantv.xml','epg_tvmap.xml']
+          agora = datetime.datetime.now(datetime.timezone.utc)
+          falhas = []
+          for arquivo in arquivos:
+              try:
+                  ts = subprocess.check_output(['git','log','-1','--format=%cI','--',arquivo], text=True).strip()
+                  if not ts:
+                      raise ValueError('sem commit')
+                  idade = (agora - datetime.datetime.fromisoformat(ts)).total_seconds()/3600
+                  print(f'{arquivo}: ultima alteracao ha {idade:.1f} horas')
+                  if idade > 36:
+                      falhas.append(f'{arquivo} sem atualizacao ha {idade:.1f}h')
+              except Exception as exc:
+                  falhas.append(f'{arquivo}: {exc}')
+          if falhas:
+              sys.exit('::error::Fontes desatualizadas: ' + '; '.join(falhas))
+          PY
       - name: Run mesclador
         run: python mesclador.py
-      - name: Conferir se o XML nao saiu vazio
+      - name: Validar EPG mesclado
         run: |
-          eventos=$(tr '<' '\n' < epg.xml | grep -c '^programme ' || true)
-          echo "Eventos extraidos: $eventos"
-          if [ "$eventos" -lt 10000 ]; then
-            echo "::error::epg.xml saiu com $eventos eventos - algum epg_*.xml veio vazio ou faltando."
-            exit 1
-          fi
+          python - <<'PY'
+          import sys, xml.etree.ElementTree as ET
+          try:
+              total = sum(1 for _, el in ET.iterparse('epg.xml', events=('end',)) if el.tag == 'programme')
+          except (OSError, ET.ParseError) as exc:
+              sys.exit(f'::error::XML invalido: {exc}')
+          print(f'Programas mesclados: {total}')
+          if total < 10000:
+              sys.exit(f'::error::Apenas {total} programas; minimo 10000')
+          PY
       - name: Commit and push
+        env:
+          ARQUIVO: epg.xml
+          NOME: EPG mesclado
         run: |
-          git config --global user.name 'GitHub Actions'
-          git config --global user.email 'actions@github.com'
-          git add epg.xml
+          git config user.name "GitHub Actions"
+          git config user.email "actions@github.com"
+          git add "$ARQUIVO"
           if git diff --cached --quiet; then
             echo "Sem mudancas"
             exit 0
           fi
-          git commit -m "Atualiza EPG mesclado $(date +%Y-%m-%d_%H:%M)"
-          # Outro workflow pode ter commitado enquanto este rodava: tentar 3 vezes.
-          for i in 1 2 3; do
-            git pull --rebase --autostash || true
-            if git push; then
+          git commit -m "Atualiza $NOME $(date -u +%Y-%m-%d_%H:%M)"
+          for i in 1 2 3 4 5; do
+            if git pull --rebase origin main && git push origin HEAD:main; then
               echo "Push OK na tentativa $i"
               exit 0
             fi
-            echo "Push falhou na tentativa $i, tentando de novo..."
-            sleep 10
+            git rebase --abort 2>/dev/null || true
+            sleep $((i * 10))
           done
-          echo "::error::Push falhou apos 3 tentativas."
+          echo "::error::Falha ao publicar apos 5 tentativas"
           exit 1

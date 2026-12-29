@@ -8,50 +8,65 @@ on:
 permissions:
   contents: write
 
+# Fila compartilhada evita substituicao de execucoes pendentes e conflitos de push.
 concurrency:
   group: commitar-xml
+  queue: max
   cancel-in-progress: false
 
 jobs:
   build:
     runs-on: ubuntu-latest
+    timeout-minutes: 60
     steps:
       - uses: actions/checkout@v4
+        with:
+          ref: main
       - name: Setup Python
         uses: actions/setup-python@v5
         with:
           python-version: '3.11'
       - name: Install dependencies
-        run: pip install requests beautifulsoup4
+        run: python -m pip install requests beautifulsoup4
       - name: Run scraper
         run: python Scrapers/scraper_tvmap.py
-      - name: Conferir se o XML nao saiu vazio
+      - name: Validar XML gerado
+        env:
+          ARQUIVO: epg_tvmap.xml
+          MINIMO: '1500'
         run: |
-          eventos=$(tr '<' '\n' < epg_tvmap.xml | grep -c '^programme ' || true)
-          echo "Eventos extraidos: $eventos"
-          if [ "$eventos" -lt 1500 ]; then
-            echo "::error::Scraper extraiu $eventos eventos - provavel HTML novo ou bloqueio do site."
-            exit 1
-          fi
+          python - <<'PY'
+          import os, sys, xml.etree.ElementTree as ET
+          arquivo = os.environ['ARQUIVO']
+          minimo = int(os.environ['MINIMO'])
+          try:
+              total = sum(1 for _, el in ET.iterparse(arquivo, events=('end',)) if el.tag == 'programme')
+          except (OSError, ET.ParseError) as exc:
+              sys.exit(f'::error::XML invalido: {exc}')
+          print(f'Programas em {arquivo}: {total}')
+          if total < minimo:
+              sys.exit(f'::error::Apenas {total} programas; minimo {minimo}')
+          PY
       - name: Commit and push
+        env:
+          ARQUIVO: epg_tvmap.xml
+          NOME: 'EPG TVMap'
         run: |
-          git config --global user.name 'GitHub Actions'
-          git config --global user.email 'actions@github.com'
-          git add epg_tvmap.xml
+          git config user.name "GitHub Actions"
+          git config user.email "actions@github.com"
+          git add "$ARQUIVO"
           if git diff --cached --quiet; then
             echo "Sem mudancas"
             exit 0
           fi
-          git commit -m "Atualiza EPG TVMap $(date +%Y-%m-%d_%H:%M)"
-          # Outro workflow pode ter commitado enquanto este rodava: tentar 3 vezes.
-          for i in 1 2 3; do
-            git pull --rebase --autostash || true
-            if git push; then
+          git commit -m "Atualiza $NOME $(date -u +%Y-%m-%d_%H:%M)"
+          for i in 1 2 3 4 5; do
+            if git pull --rebase origin main && git push origin HEAD:main; then
               echo "Push OK na tentativa $i"
               exit 0
             fi
-            echo "Push falhou na tentativa $i, tentando de novo..."
-            sleep 10
+            git rebase --abort 2>/dev/null || true
+            sleep $((i * 10))
           done
-          echo "::error::Push falhou apos 3 tentativas."
+          echo "::error::Falha ao publicar apos 5 tentativas"
           exit 1
